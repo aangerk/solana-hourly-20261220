@@ -17,18 +17,25 @@ oversold dips rather than chasing strength. So the primary sleeve
 buys washouts: a name whose 14-bar RSI is at or under 28 after a real
 24-bar fall, once the last bar stops falling hard, at 24% of equity
 (16% when breadth is risk-off), plus deeper 24-bar capitulations
-(≥9%) at 22%. Those positions are sold when RSI recovers to 56 — the
-bounce has been paid. The secondary sleeve joins a genuine broad
-rally instead of watching it from cash: when at least 5 of 7 names
-are up over 12 bars and the median name is not down, the three
-strongest 24-bar names (RSI not blown out above 72) are held at 15%
-each, rotating out below the top four while falling and cut outright
-if breadth collapses. Otherwise the bot holds cash, apart from
-stabilized 6-bar dips outside risk-off breadth. Exits bank moves:
-−4% stop, +7% take-profit, a trailing stop armed at +3.5%, RSI and
-momentum-fade exits, a 30-bar time exit, an equity drawdown brake far
-inside the 25% guardrail, and quiet-window audit trades that keep
-the 8-trade minimum clear. See `STRATEGY.md` for the full table.
+(≥9%) at 22%. Those positions are sold when RSI recovers to 56 and
+the bounce has cleared cost by at least 0.3% (about the round-trip
+fee/slippage) — the bounce has actually been paid, not merely
+printed. The secondary sleeve joins a genuine broad rally instead
+of watching it from cash: when at least 5 of 7 names are up over 12
+bars and the median name is not down, the three strongest 24-bar
+names (RSI not blown out above 72, day run not already past +25%)
+are held at 15% each, rotating out below the top four while falling
+and cut outright if breadth collapses. Otherwise the bot holds
+cash, apart from stabilized 6-bar dips outside risk-off breadth.
+Aggregate exposure is capped at 88% of equity so four correlated
+washouts cannot silently become a fully-invested book. Exits bank
+moves: −4% stop, +7% take-profit, a trailing stop armed at +3.5%,
+RSI and momentum-fade exits, a 30-bar time exit, an equity drawdown
+brake far inside the 25% guardrail (its halving covers late
+guardrail buys too, since the guardrail counts trades, not
+dollars), and quiet-window audit trades in non-blown-out names that
+keep the 8-trade minimum clear. See `STRATEGY.md` for the full
+table.
 
 ## Program (`main.ts`)
 

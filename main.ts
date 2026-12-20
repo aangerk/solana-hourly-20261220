@@ -16,19 +16,30 @@
 //
 //   Leader sleeve: when at least 5 of 7 names are up over 12 bars and
 //   the median name is not down, the three strongest 24-bar names
-//   (RSI not already blown out above 72) are held at 15% each, so a
-//   genuine broad rally is joined, concentrated, instead of watched
-//   from cash. Leaders rotate out below the top four while falling,
-//   and are cut outright if median 12-bar breadth collapses under -2%.
+//   (RSI not already blown out above 72, and not already up more
+//   than 25% on the day -- a blow-off top is not a leader entry) are
+//   held at 15% each, so a genuine broad rally is joined,
+//   concentrated, instead of watched from cash. Leaders rotate out
+//   below the top four while falling, and are cut outright if median
+//   12-bar breadth collapses under -2%.
 //
 //   Otherwise cash. A plain 6-bar dip (>=3%, stabilized) is the only
 //   other entry, and never when at most 2 names are up.
 //
 // Exits bank moves: -4% hard stop, +7% take-profit, a trailing stop
 // armed at +3.5% (1.2% pullback), RSI-recovery and 6-bar fade exits,
-// and a 30-bar time exit. An equity drawdown brake halves new sizes
-// past -6% and stops them past -10%, far inside the 25% guardrail.
-// Quiet-window audit trades keep the 8-trade minimum clear cheaply.
+// and a 30-bar time exit. The RSI-recovery exit only fires once the
+// position is at least 0.3% above cost -- roughly the round-trip
+// fee/slippage -- so a bounce that merely repairs the RSI print
+// while still underwater is not sold into a locked fee loss; the
+// stop, fade, and time exits still bound that position. An equity
+// drawdown brake halves new sizes past -6% and stops them past
+// -10%, far inside the 25% guardrail, and the halving applies to
+// late guardrail buys too (a halved buy still counts as a trade).
+// Aggregate exposure is capped at 88% of equity, so four correlated
+// washouts cannot silently become a fully-invested book. Quiet-
+// window audit trades keep the 8-trade minimum clear cheaply, and
+// they avoid blown-out names for the same reason leaders do.
 //
 // Determinism: exact bigint comparisons on raw price units (RSI is a
 // ratio of summed gains to summed absolute moves, scale-invariant and
@@ -58,8 +69,13 @@ const RISK_OFF_MAX_UP = 2;
 const LEADER_TOP_N = 3;
 const LEADER_KEEP_N = 4;
 const LEADER_MIN_HOLD = 8;
-/** Leader entry guards: 24-bar >= +1.5%, 6-bar rising, <= +10%, RSI <= 72. */
+/** Leader entry guards: 24-bar >= +1.5% and <= +25% (no blow-off
+ *  tops), 6-bar rising and <= +10%, RSI <= 72. The day cap matters
+ *  because a name already up a quarter in 24 hourly bars has usually
+ *  paid its move; joining it at 15% buys the retrace, not the trend,
+ *  and the 6-bar/RSI guards alone let a steady vertical grind in. */
 const LEADER_DAY_BPS = 150;
+const LEADER_MAX_DAY_BPS = 2500;
 const LEADER_MAX_MID_BPS = 1000;
 const LEADER_MAX_RSI = 72;
 /** Dip entry: 6-bar fall >= 3%, last bar no worse than -0.8%. */
@@ -69,8 +85,20 @@ const DIP_STAB_BPS = 80;
 const RSI_BUY = 28;
 const RSI_DAY_BPS = 300;
 const RSI_STAB_BPS = 100;
-/** RSI recovery exit for mean-reversion positions. */
+/** RSI recovery exit for mean-reversion positions, only once the
+ *  position clears cost by 0.3% (about the round-trip fee+slippage):
+ *  RSI can repair to 56 on a bounce that is still below the fill
+ *  after costs, and selling there locks in a fee loss and burns a
+ *  cooldown; stop/fade/time exits still bound the held position. */
 const RSI_SELL = 56;
+const RSI_SELL_MIN_PROFIT_BPS = 30;
+/** Aggregate exposure cap: existing position value plus new targets
+ *  may not exceed 88% of equity. Four 24% washouts in a correlated
+ *  bleed would otherwise reach 96% invested -- buy-and-hold's risk
+ *  profile with extra fees -- before the drawdown brake ever sees
+ *  a loss. The cap scales new targets down proportionally and
+ *  always leaves a cash buffer for the next, deeper dislocation. */
+const MAX_EXPOSURE_BPS = 8800;
 /** Capitulation entry: 24-bar fall >= 9%, last bar no worse than -1.2%. */
 const CAP_BPS = 900;
 const CAP_STAB_BPS = 120;
@@ -247,11 +275,14 @@ function tier(symbol: string, seq: number, late: boolean): Tier {
     !fell(symbol, 1, RSI_STAB_BPS, seq)
   ) return 3;
   // Leader book, only while breadth confirms a broad advance, and not
-  // into a name whose RSI is already blown out.
+  // into a name whose RSI is already blown out or whose 24-bar run
+  // has already paid out (+25%): both are blow-off entries whose
+  // next move is more often the retrace than a continuation.
   if (
     riskOn &&
     (leaderRank.get(symbol) ?? 99) <= LEADER_TOP_N &&
     rose(symbol, DAY, LEADER_DAY_BPS, seq) &&
+    !rose(symbol, DAY, LEADER_MAX_DAY_BPS, seq) &&
     rose(symbol, MID, 0, seq) &&
     !rose(symbol, MID, LEADER_MAX_MID_BPS, seq) &&
     !rsiCmp(symbol, seq, LEADER_MAX_RSI, true)
@@ -274,7 +305,18 @@ function mustExit(symbol: string, seq: number): 'stop' | 'exit' | null {
   const held = seq - (entrySeq.get(symbol) ?? seq);
   // Mean-reversion positions are sold into RSI recovery: the bounce
   // that was bought has happened; holding on is a different trade.
-  if ((entryTier.get(symbol) === 3 || entryTier.get(symbol) === 4) && held >= 2 && rsiCmp(symbol, seq, RSI_SELL, true)) return 'exit';
+  // But only once the bounce has actually paid: value must clear
+  // cost by RSI_SELL_MIN_PROFIT_BPS, otherwise the RSI print has
+  // repaired on a move too small to cover round-trip costs and the
+  // sale would lock in a fee loss. An underwater position whose
+  // RSI recovers is still bounded by the stop above, the fade
+  // below, and the 30-bar time exit -- it is not held forever.
+  if (
+    (entryTier.get(symbol) === 3 || entryTier.get(symbol) === 4) &&
+    held >= 2 &&
+    v * BPS >= p.cost * (BPS + BigInt(RSI_SELL_MIN_PROFIT_BPS)) &&
+    rsiCmp(symbol, seq, RSI_SELL, true)
+  ) return 'exit';
   if (entryTier.get(symbol) === 2) {
     // Leaders leave on regime collapse, or on rotation: out of the
     // keep-zone and falling, after a minimum hold against churn.
@@ -304,14 +346,31 @@ function buys(cands: readonly { symbol: string; tier: Tier }[], late = false): O
       : c.tier === 2 ? LEADER_WEIGHT_BPS
       : DIP_WEIGHT_BPS;
     let want = (BigInt(weight) * equity) / BPS;
-    if (braked && !late) want /= 2n;
+    // The drawdown brake halves late guardrail buys too: the
+    // guardrail counts trades, not dollars, so a halved late buy
+    // clears the 8-trade minimum exactly as well at half the risk.
+    // (Only the hard stop is waived for late buys, so the minimum
+    // can still be met in a deep drawdown.)
+    if (braked) want /= 2n;
     return want < capWeight ? want : capWeight;
   });
+  // Aggregate exposure cap: scale new targets so existing position
+  // value plus new buys stays within MAX_EXPOSURE_BPS of equity.
+  // Without it, four correlated 24% washouts reach 96% invested
+  // before any loss trips the brake. Scaling (not dropping the
+  // last candidate) keeps every qualifying dislocation represented
+  // while preserving a cash buffer for a deeper print.
+  let heldValue = 0n;
+  for (const symbol of positions.keys()) heldValue += valueAt(symbol);
+  const exposureRoom = (BigInt(MAX_EXPOSURE_BPS) * equity) / BPS - heldValue;
+  if (exposureRoom <= 0n) return [];
   const total = targets.reduce((a, b) => a + b, 0n);
+  const budget = total < cash ? total : cash;
+  const capped = budget < exposureRoom ? budget : exposureRoom;
   const orders: Order[] = [];
   for (let i = 0; i < coming.length; i++) {
     let slice = targets[i];
-    if (total > cash) slice = (targets[i] * cash) / total;
+    if (total > capped) slice = (targets[i] * capped) / total;
     if (slice <= 0n || slice < minNotional) continue;
     pendingTier.set(coming[i].symbol, coming[i].tier);
     orders.push({ side: 'buy', client_id: clientId(), symbol: coming[i].symbol, notional_quote_units: slice.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS });
@@ -436,11 +495,20 @@ function onBatch(batch: Batch): Order[] {
   // two trades. Repeats until the minimum clears; never fires when
   // the strategy is actually trading.
   if (cands.length === 0 && seq - warmup >= 30 && seq - warmup < LATE_BAR && ordersSent < 6 && probePending === null && positions.size < TOP_N && cash > 0n) {
-    const best = rankedBy(DAY, seq).find((s) => {
+    // Probe in the strongest name that is not itself blown out
+    // (RSI > 72 or +10% in 6 bars): the probe is held one bar, and
+    // a blow-off name is exactly where a one-bar hold pays the
+    // retrace. Fall back to the plain strongest name only if every
+    // candidate is blown out, so the guardrail still clears.
+    const probeEligible = (s: string): boolean => {
       if (positions.has(s) || !present.has(s)) return false;
       const cooled = lastSell.get(s);
       return cooled === undefined || seq - cooled >= (sellCooldown.get(s) ?? COOLDOWN_BARS);
-    }) ?? null;
+    };
+    const ranked = rankedBy(DAY, seq);
+    const best = ranked.find((s) => probeEligible(s) && !rsiCmp(s, seq, LEADER_MAX_RSI, true) && !rose(s, MID, LEADER_MAX_MID_BPS, seq))
+      ?? ranked.find(probeEligible)
+      ?? null;
     if (best !== null) {
       const slice = (300n * equity) / BPS;
       const minNotional = BigInt(hello!.fees.min_notional_quote_units);
@@ -456,12 +524,21 @@ function onBatch(batch: Batch): Order[] {
 
   let orders = buys(cands, late);
   if (orders.length === 0 && late) {
-    // Guardrail insurance: buy the strongest 24-bar name not held.
-    const best = rankedBy(DAY, seq).find((s) => {
+    // Guardrail insurance: buy the strongest 24-bar name not held,
+    // preferring one that is not blown out (same RSI / 6-bar guards
+    // as the probe): this buy is held at full dip size, not probe
+    // size, so a blow-off entry here is a real position in the
+    // retrace. Fall back to the plain strongest name if all are
+    // blown out, so the trade minimum still clears.
+    const lateEligible = (s: string): boolean => {
       if (positions.has(s) || !present.has(s)) return false;
       const cooled = lastSell.get(s);
       return cooled === undefined || seq - cooled >= (sellCooldown.get(s) ?? COOLDOWN_BARS);
-    }) ?? null;
+    };
+    const ranked = rankedBy(DAY, seq);
+    const best = ranked.find((s) => lateEligible(s) && !rsiCmp(s, seq, LEADER_MAX_RSI, true) && !rose(s, MID, LEADER_MAX_MID_BPS, seq))
+      ?? ranked.find(lateEligible)
+      ?? null;
     if (best !== null) orders = buys([{ symbol: best, tier: 1 }], true);
   }
   ordersSent += orders.length;
